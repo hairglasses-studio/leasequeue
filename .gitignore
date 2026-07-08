@@ -1,0 +1,5 @@
+/dist/
+*.jsonl
+*.test
+*.out
+.DS_Store

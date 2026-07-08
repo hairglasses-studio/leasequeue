@@ -1,0 +1,479 @@
+// Package leasequeue implements a crash-safe, two-phase reservation (lease)
+// protocol for coordinating exclusive work across independent, possibly
+// unreliable workers — think multiple agents, workers, or processes racing
+// to claim units of work from a shared queue.
+//
+// Origin: this package grew out of a multi-agent build system where a
+// crashed worker held an in-memory-only lock on a unit of work; a second
+// worker, unaware the first had died mid-task, picked up the same work and
+// the two clobbered each other's output. The fix was to stop trusting
+// in-memory state as the source of truth for "is this held" and instead
+// make every hold an explicit, time-bounded lease backed by durable,
+// replayable storage: a *reservation* with a TTL, recorded to an
+// append-only ledger, so a hold from a dead process is reliably treated as
+// dead too.
+//
+// The two-phase contract is:
+//
+//  1. **Reserve(id, agent, ttl) → token** — hold the item. Other workers see
+//     it as "taken" until either the holder Claims, the holder Cancels, or
+//     the TTL elapses (whichever comes first).
+//  2. **Claim(id, token) → finalize** — convert the reservation into a
+//     permanent claim. Only the original token-holder can finalize; a
+//     worker that crashes between Reserve and Claim simply lets the TTL
+//     drain and another worker can re-Reserve the same item cleanly. The
+//     token acts as a fencing token: presenting the wrong one, or presenting
+//     it after expiry, never succeeds — so a stale or zombie holder can't
+//     finalize work it no longer owns.
+//
+// The reaper goroutine (see reservations_reaper.go) periodically calls
+// CleanExpired() so dead reservations don't pile up in the active map or on
+// disk.
+package leasequeue
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/hairglasses-studio/leasequeue/internal/jsonl"
+)
+
+// ErrAlreadyReserved is returned when Reserve is called for a tranche that
+// already has a live (non-expired, non-claimed, non-cancelled) reservation.
+var ErrAlreadyReserved = errors.New("leasequeue: tranche already reserved")
+
+// ErrInvalidToken is returned when Claim is called with a token that does
+// not match the active reservation's token.
+var ErrInvalidToken = errors.New("leasequeue: reservation token does not match")
+
+// ErrNoReservation is returned when Claim or Cancel is called for a tranche
+// that has no active reservation (either never reserved, or expired, or
+// already claimed).
+var ErrNoReservation = errors.New("leasequeue: no active reservation")
+
+// ErrExpired is returned when Claim is called after the reservation's
+// ExpiresAt has already passed.
+var ErrExpired = errors.New("leasequeue: reservation expired before claim")
+
+// reservationStatus is the lifecycle stage written into the JSONL ledger
+// for crash recovery and audit.
+type reservationStatus string
+
+const (
+	statusReserved  reservationStatus = "reserved"
+	statusClaimed   reservationStatus = "claimed"
+	statusCancelled reservationStatus = "cancelled"
+)
+
+// Reservation is one outstanding hold on a tranche. The same struct shape
+// is written to the JSONL ledger — every Reserve, Claim, Cancel, and reap
+// produces a new line with `Status` set accordingly so the file forms a
+// chronological log rather than a mutable view.
+type Reservation struct {
+	// TrancheID is the queue-wide identity of the unit of work being held.
+	TrancheID string `json:"tranche_id"`
+
+	// AgentID identifies the holder. Used for audit and to let an agent
+	// see "what do I own right now" via FilterByAgent (future helper).
+	AgentID string `json:"agent_id"`
+
+	// Token is a 16-byte hex secret. Reserve returns it to the holder;
+	// Claim requires it back. Stops a different agent that observed the
+	// tranche_id in logs from racing to claim what isn't theirs.
+	Token string `json:"token"`
+
+	// CreatedAt is when Reserve fired (wall-clock, UTC, RFC3339Nano).
+	CreatedAt time.Time `json:"created_at"`
+
+	// ExpiresAt is CreatedAt + ttl. After this point the reservation is
+	// dead even if no Cancel/reap has rewritten the file yet.
+	ExpiresAt time.Time `json:"expires_at"`
+
+	// Status reflects the most recent transition. The active in-memory
+	// map only ever holds Reservations with Status == statusReserved.
+	Status reservationStatus `json:"status"`
+
+	// ClaimedAt is set when Status == statusClaimed.
+	ClaimedAt *time.Time `json:"claimed_at,omitempty"`
+
+	// CancelledAt is set when Status == statusCancelled.
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
+
+	// ReapedAt is set when CleanExpired removed the reservation as
+	// expired without an explicit Claim or Cancel.
+	ReapedAt *time.Time `json:"reaped_at,omitempty"`
+}
+
+// Registry is the in-memory + on-disk state machine for tranche
+// reservations. Safe for concurrent use; all mutating methods take the
+// write lock and persist via internal/jsonl.AppendValidated so the ledger
+// never contains a malformed line.
+type Registry struct {
+	path string
+
+	mu     sync.RWMutex
+	active map[string]*Reservation // key: TrancheID
+
+	// nowFn lets tests inject a deterministic clock; defaults to time.Now.
+	nowFn func() time.Time
+}
+
+// Option configures NewRegistry. Future-proofing: tests inject a clock.
+type Option func(*Registry)
+
+// WithClock overrides the time source used for CreatedAt/ExpiresAt and
+// for expiry checks. Tests use this; production callers do not.
+func WithClock(now func() time.Time) Option {
+	return func(r *Registry) {
+		if now != nil {
+			r.nowFn = now
+		}
+	}
+}
+
+// NewRegistry creates a Registry backed by `path` (the JSONL ledger). If
+// the file already exists, the ledger is replayed: the most recent line
+// per tranche_id wins, and any reservation whose final state is "reserved"
+// **and** still within ExpiresAt re-populates the active map. All others
+// (claimed, cancelled, reaped, or expired) are dropped on the floor —
+// they are terminal states.
+//
+// Returns the Registry plus a count of reservations that were active at
+// recovery time (helpful for `slog.Info("reservations: recovered N").
+func NewRegistry(path string, opts ...Option) (*Registry, int, error) {
+	if path == "" {
+		return nil, 0, errors.New("leasequeue: NewRegistry requires non-empty path")
+	}
+	r := &Registry{
+		path:   path,
+		active: make(map[string]*Reservation),
+		nowFn:  time.Now,
+	}
+	for _, opt := range opts {
+		opt(r)
+	}
+	recovered, err := r.replay()
+	if err != nil {
+		return nil, 0, err
+	}
+	return r, recovered, nil
+}
+
+// replay reads the ledger from disk (if present), keeps only the latest
+// record per tranche_id, and seeds the active map with surviving
+// reservations.
+func (r *Registry) replay() (int, error) {
+	f, err := os.Open(r.path)
+	if errors.Is(err, os.ErrNotExist) {
+		// No ledger yet — nothing to recover.
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("leasequeue: open %s: %w", r.path, err)
+	}
+	defer f.Close()
+
+	latest := make(map[string]*Reservation)
+	dec := json.NewDecoder(f)
+	for dec.More() {
+		var rec Reservation
+		if err := dec.Decode(&rec); err != nil {
+			// Skip malformed lines rather than fail recovery — the
+			// jsonl.AppendValidated writer prevents new ones, but
+			// ledgers written before this validation existed may carry
+			// historical garbage.
+			continue
+		}
+		if rec.TrancheID == "" {
+			continue
+		}
+		// Last writer per tranche_id wins.
+		latest[rec.TrancheID] = &rec
+	}
+
+	now := r.nowFn()
+	recovered := 0
+	for id, rec := range latest {
+		if rec.Status != statusReserved {
+			continue
+		}
+		if !rec.ExpiresAt.IsZero() && now.After(rec.ExpiresAt) {
+			continue
+		}
+		r.active[id] = rec
+		recovered++
+	}
+	return recovered, nil
+}
+
+// Reserve places a hold on `trancheID` for `agentID` lasting `ttl`. On
+// success it returns the secret token the caller must present to Claim.
+// If a live reservation already exists for the tranche, returns
+// ErrAlreadyReserved without mutating state.
+//
+// `ttl` is clamped to a minimum of 1 second so a zero/negative TTL never
+// produces an immediately-expired reservation.
+func (r *Registry) Reserve(trancheID, agentID string, ttl time.Duration) (string, error) {
+	if trancheID == "" {
+		return "", errors.New("leasequeue: Reserve requires tranche_id")
+	}
+	if agentID == "" {
+		return "", errors.New("leasequeue: Reserve requires agent_id")
+	}
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.nowFn()
+	if existing, ok := r.active[trancheID]; ok {
+		// Re-check liveness inside the lock — the reaper may not have
+		// run since the entry expired.
+		if !existing.ExpiresAt.IsZero() && now.After(existing.ExpiresAt) {
+			delete(r.active, trancheID)
+		} else {
+			return "", fmt.Errorf("%w: tranche=%s held by agent=%s until %s",
+				ErrAlreadyReserved, trancheID, existing.AgentID,
+				existing.ExpiresAt.UTC().Format(time.RFC3339))
+		}
+	}
+
+	token, err := newToken()
+	if err != nil {
+		return "", fmt.Errorf("leasequeue: generate token: %w", err)
+	}
+
+	res := &Reservation{
+		TrancheID: trancheID,
+		AgentID:   agentID,
+		Token:     token,
+		CreatedAt: now,
+		ExpiresAt: now.Add(ttl),
+		Status:    statusReserved,
+	}
+	if err := jsonl.AppendValidated(r.path, res, "tranche_id", "agent_id", "token", "status"); err != nil {
+		return "", fmt.Errorf("leasequeue: persist reservation: %w", err)
+	}
+	r.active[trancheID] = res
+	return token, nil
+}
+
+// Claim finalizes a reservation. The caller must present the same token
+// that Reserve returned. On success the tranche is removed from the
+// active map and a new "claimed" line is appended to the ledger (we do
+// not rewrite the original "reserved" line — the file is append-only by
+// design so the audit trail stays intact).
+func (r *Registry) Claim(trancheID, token string) (*Reservation, error) {
+	if trancheID == "" || token == "" {
+		return nil, errors.New("leasequeue: Claim requires tranche_id and token")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	res, ok := r.active[trancheID]
+	if !ok {
+		return nil, ErrNoReservation
+	}
+	if res.Token != token {
+		return nil, ErrInvalidToken
+	}
+	now := r.nowFn()
+	if !res.ExpiresAt.IsZero() && now.After(res.ExpiresAt) {
+		// Drop the dead entry so a subsequent Reserve can take it.
+		delete(r.active, trancheID)
+		return nil, ErrExpired
+	}
+
+	claimed := *res // copy so the audit line carries pre-claim metadata
+	claimed.Status = statusClaimed
+	t := now
+	claimed.ClaimedAt = &t
+	if err := jsonl.AppendValidated(r.path, &claimed, "tranche_id", "agent_id", "token", "status"); err != nil {
+		return nil, fmt.Errorf("leasequeue: persist claim: %w", err)
+	}
+	delete(r.active, trancheID)
+	return &claimed, nil
+}
+
+// Cancel releases a reservation without claiming it. Used when the
+// holder decides not to do the work (e.g., precondition failed after
+// Reserve). Like Claim, only the token-holder can cancel.
+func (r *Registry) Cancel(trancheID, token string) error {
+	if trancheID == "" || token == "" {
+		return errors.New("leasequeue: Cancel requires tranche_id and token")
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	res, ok := r.active[trancheID]
+	if !ok {
+		return ErrNoReservation
+	}
+	if res.Token != token {
+		return ErrInvalidToken
+	}
+
+	cancelled := *res
+	cancelled.Status = statusCancelled
+	t := r.nowFn()
+	cancelled.CancelledAt = &t
+	if err := jsonl.AppendValidated(r.path, &cancelled, "tranche_id", "agent_id", "token", "status"); err != nil {
+		return fmt.Errorf("leasequeue: persist cancel: %w", err)
+	}
+	delete(r.active, trancheID)
+	return nil
+}
+
+// Refresh extends the TTL of an existing live reservation in place. The
+// caller must present the same token Reserve returned (same guard as Claim
+// and Cancel). On success the reservation's ExpiresAt is pushed out to
+// nowFn().Add(ttl) and a fresh "reserved" line is appended to the ledger so
+// the append-only audit trail records the renewal. Unlike Claim it does NOT
+// remove the tranche from the active map — the hold persists, just longer.
+//
+// Used by the standalone checkout-lease tool to implement a renewable lease:
+// a holder still doing work calls Refresh to avoid the reaper freeing its
+// path mid-task. `ttl` is clamped to a minimum of 1 second exactly like
+// Reserve.
+func (r *Registry) Refresh(trancheID, token string, ttl time.Duration) (*Reservation, error) {
+	if trancheID == "" || token == "" {
+		return nil, errors.New("leasequeue: Refresh requires tranche_id and token")
+	}
+	if ttl < time.Second {
+		ttl = time.Second
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	res, ok := r.active[trancheID]
+	if !ok {
+		return nil, ErrNoReservation
+	}
+	if res.Token != token {
+		return nil, ErrInvalidToken
+	}
+	now := r.nowFn()
+	if !res.ExpiresAt.IsZero() && now.After(res.ExpiresAt) {
+		// Already dead — drop it so a subsequent Reserve can take it.
+		delete(r.active, trancheID)
+		return nil, ErrExpired
+	}
+
+	refreshed := *res // copy so the audit line carries pre-refresh metadata
+	refreshed.ExpiresAt = now.Add(ttl)
+	refreshed.Status = statusReserved
+	if err := jsonl.AppendValidated(r.path, &refreshed, "tranche_id", "agent_id", "token", "status"); err != nil {
+		return nil, fmt.Errorf("leasequeue: persist refresh: %w", err)
+	}
+	r.active[trancheID] = &refreshed
+	return &refreshed, nil
+}
+
+// IsActive reports whether `trancheID` currently has a live (non-expired,
+// non-claimed, non-cancelled) reservation. Read-only; cheap.
+func (r *Registry) IsActive(trancheID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	res, ok := r.active[trancheID]
+	if !ok {
+		return false
+	}
+	if !res.ExpiresAt.IsZero() && r.nowFn().After(res.ExpiresAt) {
+		return false
+	}
+	return true
+}
+
+// ActiveSnapshot returns a copy of the active reservations for diagnostic
+// surfaces. Callers must not mutate the returned slice's elements; they
+// are pointers into shared state.
+func (r *Registry) ActiveSnapshot() []*Reservation {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*Reservation, 0, len(r.active))
+	for _, res := range r.active {
+		copy := *res
+		out = append(out, &copy)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out
+}
+
+// CleanExpired walks the active map, removes entries whose ExpiresAt has
+// passed, and appends terminal expiry records to the ledger. Returns the count
+// of cleaned entries.
+//
+// The append-only record lets an audit reader reconstruct "agent X let tranche
+// Y expire at T" while replay can treat the latest expired line as terminal.
+func (r *Registry) CleanExpired() (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.nowFn()
+	var expired []*Reservation
+	for id, res := range r.active {
+		if !res.ExpiresAt.IsZero() && now.After(res.ExpiresAt) {
+			reaped := *res
+			reaped.Status = statusReserved // pre-state in the audit line
+			t := now
+			reaped.ReapedAt = &t
+			expired = append(expired, &reaped)
+			delete(r.active, id)
+		}
+	}
+	if len(expired) == 0 {
+		return 0, nil
+	}
+
+	// Append a "reaped" terminal record per expired reservation. We
+	// reuse the same JSONL path so a downstream reader sees the full
+	// timeline. Status stays "reserved" for these lines (the recovery
+	// replay treats `ReapedAt != nil` as terminal regardless).
+	for _, e := range expired {
+		// Re-encode with a synthetic terminal status so replay is
+		// unambiguous if a later reader only checks Status.
+		terminal := *e
+		terminal.Status = "expired"
+		if err := jsonl.AppendValidated(r.path, &terminal, "tranche_id", "agent_id", "token", "status"); err != nil {
+			return 0, fmt.Errorf("leasequeue: persist expiry: %w", err)
+		}
+	}
+	return len(expired), nil
+}
+
+// Path returns the on-disk JSONL ledger path. Useful for tests and for
+// the reaper's logging.
+func (r *Registry) Path() string { return r.path }
+
+// newToken produces a 16-byte random hex string (32 chars). Errors only
+// if the system entropy source is broken — extremely rare.
+func newToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// DefaultLedgerPath returns a conventional reservations ledger path rooted
+// under `workspace` (e.g. a project or working directory), stored in a
+// hidden `.leasequeue/` subdirectory alongside any other application state.
+// Pure helper; does not touch the filesystem.
+func DefaultLedgerPath(workspace string) string {
+	return filepath.Join(workspace, ".leasequeue", "reservations.jsonl")
+}
