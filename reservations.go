@@ -22,9 +22,10 @@
 //     permanent claim. Only the original token-holder can finalize; a
 //     worker that crashes between Reserve and Claim simply lets the TTL
 //     drain and another worker can re-Reserve the same item cleanly. The
-//     token acts as a fencing token: presenting the wrong one, or presenting
-//     it after expiry, never succeeds — so a stale or zombie holder can't
-//     finalize work it no longer owns.
+//     token is the holder secret: presenting the wrong one, or presenting
+//     it after expiry, never succeeds. Separately, every Reserve issues a
+//     strictly increasing Fence (persisted in the ledger); the *Fenced calls
+//     and FenceGuard reject a holder whose fence is older than the newest.
 //
 // The reaper goroutine (see reservations_reaper.go) periodically calls
 // CleanExpired() so dead reservations don't pile up in the active map or on
@@ -63,6 +64,12 @@ var ErrNoReservation = errors.New("leasequeue: no active reservation")
 // ExpiresAt has already passed.
 var ErrExpired = errors.New("leasequeue: reservation expired before claim")
 
+// ErrStaleFence is returned by the fenced mutating calls (ClaimFenced,
+// RefreshFenced, CancelFenced) and by CheckFence when the presented fence is
+// older than the newest fence issued for that tranche. It means a newer
+// holder has taken the tranche since the caller reserved it.
+var ErrStaleFence = errors.New("leasequeue: stale fence, a newer holder has taken this tranche")
+
 // reservationStatus is the lifecycle stage written into the JSONL ledger
 // for crash recovery and audit.
 type reservationStatus string
@@ -89,6 +96,13 @@ type Reservation struct {
 	// Claim requires it back. Stops a different agent that observed the
 	// tranche_id in logs from racing to claim what isn't theirs.
 	Token string `json:"token"`
+
+	// Fence is a strictly increasing integer issued by the Registry on every
+	// successful Reserve and written to the ledger. Unlike Token it is not a
+	// secret: the holder passes it to downstream resources, which reject any
+	// write carrying a smaller fence than one they have already seen. Zero
+	// means the line was written by a version without fences.
+	Fence uint64 `json:"fence,omitempty"`
 
 	// CreatedAt is when Reserve fired (wall-clock, UTC, RFC3339Nano).
 	CreatedAt time.Time `json:"created_at"`
@@ -122,6 +136,12 @@ type Registry struct {
 	mu     sync.RWMutex
 	active map[string]*Reservation // key: TrancheID
 
+	// lastFence is the newest fence issued by this registry, across every
+	// tranche. highest is the newest fence issued per tranche. Both are
+	// rebuilt from the whole ledger on startup, terminal lines included.
+	lastFence uint64
+	highest   map[string]uint64
+
 	// nowFn lets tests inject a deterministic clock; defaults to time.Now.
 	nowFn func() time.Time
 }
@@ -153,9 +173,10 @@ func NewRegistry(path string, opts ...Option) (*Registry, int, error) {
 		return nil, 0, errors.New("leasequeue: NewRegistry requires non-empty path")
 	}
 	r := &Registry{
-		path:   path,
-		active: make(map[string]*Reservation),
-		nowFn:  time.Now,
+		path:    path,
+		active:  make(map[string]*Reservation),
+		highest: make(map[string]uint64),
+		nowFn:   time.Now,
 	}
 	for _, opt := range opts {
 		opt(r)
@@ -195,6 +216,12 @@ func (r *Registry) replay() (int, error) {
 		if rec.TrancheID == "" {
 			continue
 		}
+		if rec.Fence > r.lastFence {
+			r.lastFence = rec.Fence
+		}
+		if rec.Fence > r.highest[rec.TrancheID] {
+			r.highest[rec.TrancheID] = rec.Fence
+		}
 		// Last writer per tranche_id wins.
 		latest[rec.TrancheID] = &rec
 	}
@@ -222,11 +249,23 @@ func (r *Registry) replay() (int, error) {
 // `ttl` is clamped to a minimum of 1 second so a zero/negative TTL never
 // produces an immediately-expired reservation.
 func (r *Registry) Reserve(trancheID, agentID string, ttl time.Duration) (string, error) {
+	res, err := r.ReserveFenced(trancheID, agentID, ttl)
+	if err != nil {
+		return "", err
+	}
+	return res.Token, nil
+}
+
+// ReserveFenced is Reserve that also returns the new fence. The returned
+// Reservation is a copy carrying Token and Fence; the Fence is strictly
+// greater than every fence this registry (and any ledger it replayed) has
+// issued before, for any tranche.
+func (r *Registry) ReserveFenced(trancheID, agentID string, ttl time.Duration) (*Reservation, error) {
 	if trancheID == "" {
-		return "", errors.New("leasequeue: Reserve requires tranche_id")
+		return nil, errors.New("leasequeue: Reserve requires tranche_id")
 	}
 	if agentID == "" {
-		return "", errors.New("leasequeue: Reserve requires agent_id")
+		return nil, errors.New("leasequeue: Reserve requires agent_id")
 	}
 	if ttl < time.Second {
 		ttl = time.Second
@@ -242,7 +281,7 @@ func (r *Registry) Reserve(trancheID, agentID string, ttl time.Duration) (string
 		if !existing.ExpiresAt.IsZero() && now.After(existing.ExpiresAt) {
 			delete(r.active, trancheID)
 		} else {
-			return "", fmt.Errorf("%w: tranche=%s held by agent=%s until %s",
+			return nil, fmt.Errorf("%w: tranche=%s held by agent=%s until %s",
 				ErrAlreadyReserved, trancheID, existing.AgentID,
 				existing.ExpiresAt.UTC().Format(time.RFC3339))
 		}
@@ -250,22 +289,87 @@ func (r *Registry) Reserve(trancheID, agentID string, ttl time.Duration) (string
 
 	token, err := newToken()
 	if err != nil {
-		return "", fmt.Errorf("leasequeue: generate token: %w", err)
+		return nil, fmt.Errorf("leasequeue: generate token: %w", err)
 	}
 
 	res := &Reservation{
 		TrancheID: trancheID,
 		AgentID:   agentID,
 		Token:     token,
+		Fence:     r.lastFence + 1,
 		CreatedAt: now,
 		ExpiresAt: now.Add(ttl),
 		Status:    statusReserved,
 	}
 	if err := jsonl.AppendValidated(r.path, res, "tranche_id", "agent_id", "token", "status"); err != nil {
-		return "", fmt.Errorf("leasequeue: persist reservation: %w", err)
+		return nil, fmt.Errorf("leasequeue: persist reservation: %w", err)
 	}
+	r.lastFence = res.Fence
+	r.highest[trancheID] = res.Fence
 	r.active[trancheID] = res
-	return token, nil
+	out := *res
+	return &out, nil
+}
+
+// checkFenceLocked rejects a fence older than the newest one issued for the
+// tranche. The caller holds r.mu.
+func (r *Registry) checkFenceLocked(trancheID string, fence uint64) error {
+	if fence < r.highest[trancheID] {
+		return fmt.Errorf("%w: tranche=%s fence=%d newest=%d",
+			ErrStaleFence, trancheID, fence, r.highest[trancheID])
+	}
+	return nil
+}
+
+// CheckFence returns ErrStaleFence when fence is older than the newest fence
+// issued for trancheID by this registry. It does not check the token.
+func (r *Registry) CheckFence(trancheID string, fence uint64) error {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.checkFenceLocked(trancheID, fence)
+}
+
+// ClaimFenced is Claim that first rejects a stale fence with ErrStaleFence,
+// so a holder that lost the tranche to a newer one gets a distinct error
+// even after the newer holder has claimed, cancelled or expired.
+func (r *Registry) ClaimFenced(trancheID, token string, fence uint64) (*Reservation, error) {
+	return r.claim(trancheID, token, &fence)
+}
+
+// RefreshFenced is Refresh with the same stale-fence rejection as ClaimFenced.
+func (r *Registry) RefreshFenced(trancheID, token string, fence uint64, ttl time.Duration) (*Reservation, error) {
+	return r.refresh(trancheID, token, ttl, &fence)
+}
+
+// CancelFenced is Cancel with the same stale-fence rejection as ClaimFenced.
+func (r *Registry) CancelFenced(trancheID, token string, fence uint64) error {
+	return r.cancel(trancheID, token, &fence)
+}
+
+// FenceGuard is the downstream half of the pattern: a resource that records
+// the highest fence it has accepted per resource name and refuses anything
+// older. Safe for concurrent use.
+type FenceGuard struct {
+	mu   sync.Mutex
+	seen map[string]uint64
+}
+
+// NewFenceGuard returns an empty guard.
+func NewFenceGuard() *FenceGuard {
+	return &FenceGuard{seen: make(map[string]uint64)}
+}
+
+// CheckFence accepts fence and records it when it is at least the highest
+// seen for resource, and returns ErrStaleFence when it is older.
+func (g *FenceGuard) CheckFence(resource string, fence uint64) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if fence < g.seen[resource] {
+		return fmt.Errorf("%w: resource=%s fence=%d highest=%d",
+			ErrStaleFence, resource, fence, g.seen[resource])
+	}
+	g.seen[resource] = fence
+	return nil
 }
 
 // Claim finalizes a reservation. The caller must present the same token
@@ -274,12 +378,21 @@ func (r *Registry) Reserve(trancheID, agentID string, ttl time.Duration) (string
 // not rewrite the original "reserved" line — the file is append-only by
 // design so the audit trail stays intact).
 func (r *Registry) Claim(trancheID, token string) (*Reservation, error) {
+	return r.claim(trancheID, token, nil)
+}
+
+func (r *Registry) claim(trancheID, token string, fence *uint64) (*Reservation, error) {
 	if trancheID == "" || token == "" {
 		return nil, errors.New("leasequeue: Claim requires tranche_id and token")
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if fence != nil {
+		if err := r.checkFenceLocked(trancheID, *fence); err != nil {
+			return nil, err
+		}
+	}
 
 	res, ok := r.active[trancheID]
 	if !ok {
@@ -310,12 +423,21 @@ func (r *Registry) Claim(trancheID, token string) (*Reservation, error) {
 // holder decides not to do the work (e.g., precondition failed after
 // Reserve). Like Claim, only the token-holder can cancel.
 func (r *Registry) Cancel(trancheID, token string) error {
+	return r.cancel(trancheID, token, nil)
+}
+
+func (r *Registry) cancel(trancheID, token string, fence *uint64) error {
 	if trancheID == "" || token == "" {
 		return errors.New("leasequeue: Cancel requires tranche_id and token")
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if fence != nil {
+		if err := r.checkFenceLocked(trancheID, *fence); err != nil {
+			return err
+		}
+	}
 
 	res, ok := r.active[trancheID]
 	if !ok {
@@ -348,6 +470,10 @@ func (r *Registry) Cancel(trancheID, token string) error {
 // path mid-task. `ttl` is clamped to a minimum of 1 second exactly like
 // Reserve.
 func (r *Registry) Refresh(trancheID, token string, ttl time.Duration) (*Reservation, error) {
+	return r.refresh(trancheID, token, ttl, nil)
+}
+
+func (r *Registry) refresh(trancheID, token string, ttl time.Duration, fence *uint64) (*Reservation, error) {
 	if trancheID == "" || token == "" {
 		return nil, errors.New("leasequeue: Refresh requires tranche_id and token")
 	}
@@ -357,6 +483,11 @@ func (r *Registry) Refresh(trancheID, token string, ttl time.Duration) (*Reserva
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if fence != nil {
+		if err := r.checkFenceLocked(trancheID, *fence); err != nil {
+			return nil, err
+		}
+	}
 
 	res, ok := r.active[trancheID]
 	if !ok {
