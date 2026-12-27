@@ -120,6 +120,32 @@ stateDiagram-v2
     expired --> [*]
 ```
 
+Where the fence is issued and checked. Worker A stalls and its lease expires;
+worker B takes over with a larger fence; A wakes up and its write is refused:
+
+```mermaid
+flowchart LR
+    A["Worker A (stalled)"]
+    B["Worker B (new holder)"]
+    R["Registry: lease + fence counter"]
+    L[("Ledger: append-only JSONL")]
+    C{"fence >= highest seen?"}
+    S["Resource (the write)"]
+    X["ErrStaleFence: write refused"]
+    A -->|"1. Reserve: token, fence 1"| R
+    B -->|"2. Reserve after TTL: fence 2"| R
+    R -->|"append every change"| L
+    L -->|"replay on restart"| R
+    A -->|"3. write with fence 1"| C
+    B -->|"3. write with fence 2"| C
+    R -.->|"highest fence"| C
+    C -->|"yes"| S
+    C -->|"no"| X
+```
+
+The check is `Registry.CheckFence` on the registry side or `FenceGuard` on the
+resource side; the caller must make it before each write.
+
 `Registry` (`reservations.go`) keeps an `active` map of live reservations
 keyed by tranche ID behind a read-write mutex. `Reserve`, `Claim`, `Cancel`
 and `Refresh` first append one validated JSON line to the ledger through
