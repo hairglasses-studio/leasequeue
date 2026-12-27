@@ -2,10 +2,12 @@
 
 [![ci](https://github.com/hairglasses-studio/leasequeue/actions/workflows/ci.yml/badge.svg)](https://github.com/hairglasses-studio/leasequeue/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/hairglasses-studio/leasequeue.svg)](https://pkg.go.dev/github.com/hairglasses-studio/leasequeue) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A small, crash-safe, two-phase reservation (lease) protocol for coordinating
-exclusive access to units of work across independent, possibly unreliable
-workers — multiple agents, worker processes, or goroutines racing to claim
-items from a shared queue.
+A small two-phase reservation (lease) protocol for coordinating exclusive
+access to units of work across independent workers: multiple agents, worker
+processes, or goroutines racing to claim items from a shared queue. Its state
+survives a process crash because every change is appended to a ledger file.
+It does not survive losing the end of that file: the ledger is not fsynced
+(see "Guarantees and non-goals").
 
 ```go
 token, err := reg.Reserve("job-42", "worker-a", 60*time.Second)
@@ -23,14 +25,12 @@ item is stuck forever — or worse, a second worker that never learned about
 the first worker's crash picks up the same item, and now two workers are
 doing the same work and racing to write results over each other.
 
-This package exists because that exact failure happened: a build system
-running several independent worker agents in parallel had one agent crash
-mid-task while holding an in-memory-only lock on a unit of work. A second
-agent, with no way to know the first had died, started the same unit of work
-from scratch. Both agents finished and both tried to commit their results —
-clobbering each other's output.
+This package is built to stop that failure. It was written for setups where
+several independent worker agents run in parallel, and a stalled or dead worker
+must not block an item or overwrite the next holder's output. Each behaviour
+described below names the test that checks it.
 
-The fix is to stop treating "is this held" as something only the holder's
+The approach is to stop treating "is this held" as something only the holder's
 own memory can answer, and instead make every hold:
 
 - **explicit** — a real record, not an implicit side effect of a process
@@ -153,9 +153,12 @@ Failure cases handled:
   record per ID, restores only records still `reserved` and unexpired, and
   skips malformed lines.
 - **Concurrent writers.** `internal/jsonl` writes a short line with a single
-  `O_APPEND` write and a long line under `flock`, so lines do not interleave.
-  The writer never calls `fsync`, so a power loss can lose the last lines
-  that the operating system had not yet flushed.
+  `O_APPEND` write and a long line under `flock`. Only the long-line path is
+  tested under concurrency, with 50 goroutines in one process
+  (`TestConcurrent_NoInterleave`); the short-line path relies on the POSIX
+  append guarantee and has no concurrent test, and no test runs several
+  processes. The writer never calls `fsync`, so a power loss can lose the last
+  lines that the operating system had not yet flushed.
 
 ## Installation
 
@@ -268,8 +271,9 @@ _, err = reg.ClaimFenced("job-42", res.Token, res.Fence)
   helper that validates each record is well-formed JSON before appending it,
   and chooses between a single atomic `O_APPEND` write (for lines at or
   under the POSIX `PIPE_BUF` guarantee) and an `flock`-guarded write (for
-  longer lines), so concurrent writers from multiple processes never
-  interleave into a half-written line.
+  longer lines), so that concurrent writers do not interleave into a
+  half-written line. This holds only while one `Registry` writes the ledger
+  (see the first note above).
 - **The active in-memory map is just a cache of the ledger.** The ledger is
   the source of truth; `Registry` exists so callers don't pay a disk read on
   every `IsActive` check.
@@ -290,9 +294,13 @@ noted).
   `TestReaper_Goroutine_StopsCleanly`.
 - A restart restores live reservations and drops expired and claimed ones:
   `TestReservation_Crash_Recovery`,
-  `TestReservation_Recovery_HonoursClaimedTerminalState`.
-- Concurrent appends do not interleave:
-  `TestConcurrent_NoInterleave` (`internal/jsonl/jsonl_test.go`).
+  `TestReservation_Recovery_HonoursClaimedTerminalState`. A ledger line that is
+  not valid JSON, including one cut short at the end of the file, is skipped
+  and the rest is restored: `TestReplay_SkipsMalformedLines`
+  (`replay_malformed_test.go`).
+- Concurrent appends of long lines (over 4096 bytes, the `flock` path) do not
+  interleave: `TestConcurrent_NoInterleave` (`internal/jsonl/jsonl_test.go`,
+  50 goroutines, one process).
 - Fences strictly increase across reserve, expiry, re-reserve and claim, and
   concurrent reservers never see a duplicate or decreasing one:
   `TestFence_MonotonicAcrossReserveExpireReReserve`,
@@ -327,14 +335,16 @@ noted).
 When several agents or workers pull from one queue, an in-memory lock is lost
 with the process that held it. `leasequeue` makes the hold an explicit,
 expiring record in an append-only ledger, so a crashed worker cannot block an
-item forever and a stale worker cannot finish work that has been handed to
-someone else. It pairs with
+item forever, and a resource that checks the fence can refuse a stale worker's
+write after the item has been handed to someone else. It is meant to be used
+alongside
 [durable-recovery](https://github.com/hairglasses-studio/durable-recovery)
-(resuming the crashed session), with
+(resuming the crashed session),
 [worktree-isolate](https://github.com/hairglasses-studio/worktree-isolate)
-(a separate working copy per holder) and with
+(a separate working copy per holder) and
 [agent-consensus](https://github.com/hairglasses-studio/agent-consensus)
-(quorum before a consequential action).
+(quorum before a consequential action). This repository does not import or
+test any of them.
 
 ## Status
 

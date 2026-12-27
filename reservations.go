@@ -1,17 +1,13 @@
-// Package leasequeue implements a crash-safe, two-phase reservation (lease)
-// protocol for coordinating exclusive work across independent, possibly
-// unreliable workers — think multiple agents, workers, or processes racing
-// to claim units of work from a shared queue.
+// Package leasequeue implements a two-phase reservation (lease) protocol for
+// coordinating exclusive work across independent workers: multiple agents,
+// workers, or processes racing to claim units of work from a shared queue.
 //
-// Origin: this package grew out of a multi-agent build system where a
-// crashed worker held an in-memory-only lock on a unit of work; a second
-// worker, unaware the first had died mid-task, picked up the same work and
-// the two clobbered each other's output. The fix was to stop trusting
-// in-memory state as the source of truth for "is this held" and instead
-// make every hold an explicit, time-bounded lease backed by durable,
-// replayable storage: a *reservation* with a TTL, recorded to an
-// append-only ledger, so a hold from a dead process is reliably treated as
-// dead too.
+// Design: instead of trusting in-memory state as the source of truth for "is
+// this held", every hold is an explicit, time-bounded lease backed by an
+// append-only ledger file: a *reservation* with a TTL, so a hold from a dead
+// process expires and a restarted process can rebuild the live holds by
+// replaying the file. The ledger is not fsynced, so a power loss can drop its
+// newest lines.
 //
 // The two-phase contract is:
 //
@@ -33,11 +29,14 @@
 package leasequeue
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -203,27 +202,18 @@ func (r *Registry) replay() (int, error) {
 	defer f.Close()
 
 	latest := make(map[string]*Reservation)
-	dec := json.NewDecoder(f)
-	for dec.More() {
-		var rec Reservation
-		if err := dec.Decode(&rec); err != nil {
-			// Skip malformed lines rather than fail recovery — the
-			// jsonl.AppendValidated writer prevents new ones, but
-			// ledgers written before this validation existed may carry
-			// historical garbage.
-			continue
+	br := bufio.NewReader(f)
+	for {
+		line, readErr := br.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return 0, fmt.Errorf("leasequeue: read %s: %w", r.path, readErr)
 		}
-		if rec.TrancheID == "" {
-			continue
+		if len(bytes.TrimSpace(line)) > 0 {
+			r.replayLine(line, latest)
 		}
-		if rec.Fence > r.lastFence {
-			r.lastFence = rec.Fence
+		if readErr != nil {
+			break
 		}
-		if rec.Fence > r.highest[rec.TrancheID] {
-			r.highest[rec.TrancheID] = rec.Fence
-		}
-		// Last writer per tranche_id wins.
-		latest[rec.TrancheID] = &rec
 	}
 
 	now := r.nowFn()
@@ -239,6 +229,30 @@ func (r *Registry) replay() (int, error) {
 		recovered++
 	}
 	return recovered, nil
+}
+
+// replayLine applies one ledger line to the replay state. A line that is not
+// valid JSON is skipped rather than failing recovery: the jsonl.AppendValidated
+// writer prevents new ones, but a ledger edited by hand or cut short by a
+// crash may still hold one. Each line is decoded on its own because a
+// json.Decoder that meets a syntax error returns that same error for every
+// later call and never advances.
+func (r *Registry) replayLine(line []byte, latest map[string]*Reservation) {
+	var rec Reservation
+	if err := json.Unmarshal(line, &rec); err != nil {
+		return
+	}
+	if rec.TrancheID == "" {
+		return
+	}
+	if rec.Fence > r.lastFence {
+		r.lastFence = rec.Fence
+	}
+	if rec.Fence > r.highest[rec.TrancheID] {
+		r.highest[rec.TrancheID] = rec.Fence
+	}
+	// Last writer per tranche_id wins.
+	latest[rec.TrancheID] = &rec
 }
 
 // Reserve places a hold on `trancheID` for `agentID` lasting `ttl`. On
@@ -465,9 +479,8 @@ func (r *Registry) cancel(trancheID, token string, fence *uint64) error {
 // the append-only audit trail records the renewal. Unlike Claim it does NOT
 // remove the tranche from the active map — the hold persists, just longer.
 //
-// Used by the standalone checkout-lease tool to implement a renewable lease:
-// a holder still doing work calls Refresh to avoid the reaper freeing its
-// path mid-task. `ttl` is clamped to a minimum of 1 second exactly like
+// A holder still doing work calls Refresh to avoid the reaper freeing its
+// tranche mid-task. `ttl` is clamped to a minimum of 1 second exactly like
 // Reserve.
 func (r *Registry) Refresh(trancheID, token string, ttl time.Duration) (*Reservation, error) {
 	return r.refresh(trancheID, token, ttl, nil)
