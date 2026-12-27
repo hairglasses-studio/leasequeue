@@ -7,9 +7,8 @@
 // writes up to PIPE_BUF (4096 bytes), but it has two latent failure modes:
 //
 //  1. **Malformed records** — encoders that emit `null` for nil pointers
-//     produce JSON lines like `{"status":null,...}`. Such lines have been
-//     observed in production ledgers and there is no built-in opt-in to
-//     refuse those writes.
+//     produce JSON lines like `{"status":null,...}`, and there is no
+//     built-in opt-in to refuse those writes.
 //  2. **>PIPE_BUF lines** — a JSON line with a long Output, Rationale, or
 //     Error field can exceed 4096 bytes. Concurrent O_APPEND writes can
 //     then interleave at the byte level on most filesystems, producing
