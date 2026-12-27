@@ -344,7 +344,9 @@ noted).
 - A stale holder gets `ErrStaleFence` from fenced refresh, claim and cancel
   once a newer holder took the item, and a downstream `FenceGuard` refuses an
   older fence: `TestFence_StaleHolderRejected`,
-  `TestFenceGuard_RejectsOlderFence`.
+  `TestFenceGuard_RejectsOlderFence`. The same holds after the ledger file is
+  closed and reopened, whether the newer holder is still live or has already
+  claimed: `TestFence_StaleHolderRejectedAfterReopen` (`fence_reopen_test.go`).
 - `Refresh` extends the expiry, keeps the fence and rejects a wrong token or
   an expired lease; a claimed item can be reserved again with a new token and
   a larger fence: `TestReservation_Refresh_ExtendsExpiryAndKeepsFence`,
