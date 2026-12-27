@@ -40,11 +40,19 @@ func main() {
 	// Worker A reserves item "batch-42" with the shortest allowed TTL (1s
 	// is the floor Reserve clamps to), then "crashes" (never calls Claim
 	// or Cancel).
-	token, err := reg.Reserve("batch-42", "worker-a", time.Second)
+	resA, err := reg.ReserveFenced("batch-42", "worker-a", time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}
-	fmt.Println("worker-a reserved batch-42, token:", token[:8]+"...")
+	token := resA.Token
+	fmt.Printf("worker-a reserved batch-42, token: %s... fence: %d\n", token[:8], resA.Fence)
+
+	// The downstream resource (here an in-process guard) remembers the
+	// highest fence it has accepted and refuses anything older.
+	guard := leasequeue.NewFenceGuard()
+	if err := guard.CheckFence("batch-42-output", resA.Fence); err == nil {
+		fmt.Println("downstream accepted worker-a write, fence:", resA.Fence)
+	}
 
 	// A concurrent attempt by another worker fails immediately.
 	if _, err := reg.Reserve("batch-42", "worker-b", time.Second); errors.Is(err, leasequeue.ErrAlreadyReserved) {
@@ -58,19 +66,26 @@ func main() {
 	time.Sleep(1200 * time.Millisecond)
 
 	// worker-b can now cleanly reserve and claim the same item.
-	token2, err := reg.Reserve("batch-42", "worker-b", time.Second)
+	resB, err := reg.ReserveFenced("batch-42", "worker-b", time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}
-	res, err := reg.Claim("batch-42", token2)
+	fmt.Println("worker-b reserved batch-42, fence:", resB.Fence)
+	if err := guard.CheckFence("batch-42-output", resB.Fence); err == nil {
+		fmt.Println("downstream accepted worker-b write, fence:", resB.Fence)
+	}
+	res, err := reg.ClaimFenced("batch-42", resB.Token, resB.Fence)
 	if err != nil {
 		log.Fatal(err)
 	}
 	fmt.Printf("worker-b claimed batch-42 (status=%s, claimed_at=%s)\n", res.Status, res.ClaimedAt.Format(time.RFC3339))
 
-	// The original (stale) token from worker-a can never claim anything —
-	// it's a fencing token, not a bearer credential.
-	if _, err := reg.Claim("batch-42", token); err != nil {
-		fmt.Println("worker-a's stale token correctly rejected:", err)
+	// worker-a wakes up late. The registry refuses its claim with a stale
+	// fence, and the downstream resource refuses its write.
+	if _, err := reg.ClaimFenced("batch-42", token, resA.Fence); errors.Is(err, leasequeue.ErrStaleFence) {
+		fmt.Println("worker-a's claim correctly rejected:", err)
+	}
+	if err := guard.CheckFence("batch-42-output", resA.Fence); errors.Is(err, leasequeue.ErrStaleFence) {
+		fmt.Println("downstream rejected worker-a write:", err)
 	}
 }

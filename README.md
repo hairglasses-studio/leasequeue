@@ -57,13 +57,24 @@ Two phases:
    or `ErrExpired` if the TTL has already elapsed — even if nobody else has
    reserved `id` in the meantime.
 
-`token` is a **fencing token**, not a bearer credential: it doesn't grant
-access to anything by itself, it only proves "I am the specific holder that
+`token` is a random per-lease secret: it proves "I am the specific holder that
 `Reserve` most recently authorized for this `id`." A worker that crashes
 between `Reserve` and `Claim` simply lets the TTL drain; when it (or its
 replacement) comes back, its old token is worthless and a fresh `Reserve`
-starts the cycle again cleanly. There is never a window where two workers
-both believe they legitimately hold the same item.
+starts the cycle again cleanly.
+
+The **fencing token** is a separate value, `Fence`: a strictly increasing
+integer that `ReserveFenced` returns with the token. The registry issues one
+counter for all items, writes it to the ledger on every `Reserve`, and
+rebuilds it from the whole ledger on startup, so a recovered registry never
+issues a number less than or equal to one it issued before. A holder passes
+its `Fence` to whatever it writes to, and that resource rejects anything
+older than the highest fence it has seen. That is what stops a paused or
+partitioned worker whose lease expired from overwriting the newer holder's
+output (the standard fencing-token pattern). `ClaimFenced`, `RefreshFenced`
+and `CancelFenced` apply the same check inside the registry and return
+`ErrStaleFence`; `FenceGuard` is a small downstream helper for the resource
+side. `Reserve`, `Claim`, `Cancel` and `Refresh` are unchanged.
 
 Two supporting operations:
 
@@ -88,16 +99,97 @@ still in the "reserved" state *and* still within their TTL are restored as
 active. Anything claimed, cancelled, already expired, or previously reaped
 is dropped — those are terminal states and don't come back.
 
-That means a process can crash and restart (or a second instance can start
-up cold, pointed at the same ledger path) and correctly recover exactly
-which reservations are still live, without any of the participants needing
-to have shut down cleanly.
+That means a process can crash and restart (a new process opening the same
+ledger path once the old one is gone) and correctly recover exactly which
+reservations are still live and the highest fence issued, without any of the
+participants needing to have shut down cleanly. Ledgers written before
+fences existed still load: their lines carry no fence, which reads as zero,
+and the first fence issued after loading one is 1.
+
+## How it works
+
+```mermaid
+stateDiagram-v2
+    [*] --> reserved: Reserve(id, agent, ttl) returns token
+    reserved --> reserved: Refresh(id, token, ttl)
+    reserved --> claimed: Claim(id, token)
+    reserved --> cancelled: Cancel(id, token)
+    reserved --> expired: ttl elapsed (checked on every call, reaped by CleanExpired)
+    claimed --> [*]
+    cancelled --> [*]
+    expired --> [*]
+```
+
+`Registry` (`reservations.go`) keeps an `active` map of live reservations
+keyed by tranche ID behind a read-write mutex. `Reserve`, `Claim`, `Cancel`
+and `Refresh` first append one validated JSON line to the ledger through
+`jsonl.AppendValidated` (`internal/jsonl/jsonl.go`) and only then change the
+map, so a failed write returns an error and leaves the in-memory state as it
+was.
+
+Invariants the code enforces:
+
+- `Reserve` refuses a second live reservation on the same ID with
+  `ErrAlreadyReserved`. It re-checks `ExpiresAt` under the lock, so an
+  expired entry never blocks a new holder even if the reaper has not run.
+- The token is 16 random bytes (`newToken`). `Claim`, `Cancel` and `Refresh`
+  compare it and return `ErrInvalidToken` on a mismatch, `ErrNoReservation`
+  if nothing is active, and (`Claim`, `Refresh`) `ErrExpired` past the TTL.
+- A TTL under one second is raised to one second.
+- `ReserveFenced` sets `Fence` to the registry-wide counter plus one and
+  appends the line before raising the counter. `NewRegistry` takes the
+  maximum `fence` over every ledger line, terminal ones included, and also
+  keeps the maximum per tranche. The `*Fenced` calls compare the presented
+  fence with that per-tranche maximum under the same lock as the mutation and
+  return `ErrStaleFence` when it is smaller, before looking at the token.
+  The counter is per registry rather than per tranche so one number orders
+  every holder and one ledger line is enough to restore it.
+
+Failure cases handled:
+
+- **Holder crashes or stalls.** The TTL drains; the next `Reserve` gets a
+  new token, and the old token no longer matches or finds no entry.
+- **Process restarts.** `NewRegistry` replays the ledger, keeps the last
+  record per ID, restores only records still `reserved` and unexpired, and
+  skips malformed lines.
+- **Concurrent writers.** `internal/jsonl` writes a short line with a single
+  `O_APPEND` write and a long line under `flock`, so lines do not interleave.
+  The writer never calls `fsync`, so a power loss can lose the last lines
+  that the operating system had not yet flushed.
 
 ## Installation
 
 ```sh
 go get github.com/hairglasses-studio/leasequeue
 ```
+
+## Quickstart
+
+From a fresh clone, with Go installed (the demo takes about 1.2 seconds):
+
+```sh
+git clone https://github.com/hairglasses-studio/leasequeue
+cd leasequeue
+go run ./example
+```
+
+Output from a real run (the temporary path, token and times differ per run):
+
+```text
+ledger: /tmp/leasequeue-example1749872652/.leasequeue/reservations.jsonl
+recovered on startup: 0
+worker-a reserved batch-42, token: a4632a8f... fence: 1
+downstream accepted worker-a write, fence: 1
+worker-b's early attempt correctly rejected: leasequeue: tranche already reserved: tranche=batch-42 held by agent=worker-a until 2026-12-26T22:33:18Z
+2026/12/26 14:33:18 INFO leasequeue: reaper cleaned expired reservations path=/tmp/leasequeue-example173077576/.leasequeue/reservations.jsonl cleaned=1
+worker-b reserved batch-42, fence: 2
+downstream accepted worker-b write, fence: 2
+worker-b claimed batch-42 (status=claimed, claimed_at=2026-12-26T14:33:19-08:00)
+worker-a's claim correctly rejected: leasequeue: stale fence, a newer holder has taken this tranche: tranche=batch-42 fence=1 newest=2
+downstream rejected worker-a write: leasequeue: stale fence, a newer holder has taken this tranche: resource=batch-42-output fence=1 highest=2
+```
+
+The checks are `./ci.sh` (`go vet ./...` and `go test -count=1 ./...`).
 
 ## Usage
 
@@ -140,8 +232,19 @@ func main() {
 ```
 
 See [`example/main.go`](example/main.go) for a runnable demonstration of the
-reserve → crash → recover → claim cycle, including a rejected stale-token
-claim.
+reserve → crash → recover → claim cycle, including a stale holder rejected by
+both the registry and a downstream `FenceGuard`.
+
+The fenced form of the usage above:
+
+```go
+res, err := reg.ReserveFenced("job-42", "worker-a", 60*time.Second)
+// ... do the work, and send res.Fence with every write to the resource ...
+if err := guard.CheckFence("job-42-output", res.Fence); err != nil {
+	// errors.Is(err, leasequeue.ErrStaleFence): a newer holder exists, stop
+}
+_, err = reg.ClaimFenced("job-42", res.Token, res.Fence)
+```
 
 ## Errors
 
@@ -151,14 +254,16 @@ claim.
 | `ErrInvalidToken`    | `Claim`/`Cancel`/`Refresh` called with a token that doesn't match the active reservation. |
 | `ErrNoReservation`   | `Claim`/`Cancel`/`Refresh` called for an item with no active reservation. |
 | `ErrExpired`         | `Claim`/`Refresh` called after the reservation's TTL has already elapsed. |
+| `ErrStaleFence`      | `ClaimFenced`/`RefreshFenced`/`CancelFenced`, `Registry.CheckFence` or `FenceGuard.CheckFence` called with a fence older than the newest one. |
 
 ## Design notes
 
-- **Not a distributed lock service.** `leasequeue` coordinates workers that
-  share a single filesystem path (a local disk, or a shared/networked
-  filesystem with correct `O_APPEND` + `flock` semantics). It is not a
-  replacement for etcd/Zookeeper/Consul-style distributed consensus across
-  machines that don't share storage.
+- **Not a distributed lock service.** One `Registry` in one process owns the
+  live state, and its ledger gives that registry durability across restarts.
+  Workers reach it by calling that process. Two registries opened on one
+  ledger path each keep their own memory and their own fence counter, so they
+  can issue the same fence and are not supported. It is not a replacement for
+  etcd/Zookeeper/Consul-style consensus across machines.
 - **Ledger writes go through [`internal/jsonl`](internal/jsonl),** a small
   helper that validates each record is well-formed JSON before appending it,
   and chooses between a single atomic `O_APPEND` write (for lines at or
@@ -168,6 +273,68 @@ claim.
 - **The active in-memory map is just a cache of the ledger.** The ledger is
   the source of truth; `Registry` exists so callers don't pay a disk read on
   every `IsActive` check.
+
+## Guarantees and non-goals
+
+Each guarantee names the test that proves it (`reservations_test.go` unless
+noted).
+
+- One live holder per item: a second `Reserve` fails while the first is
+  live and succeeds after the TTL: `TestReservation_DoubleReserve_FailsWhenActive`,
+  `TestReservation_DoubleReserve_OkAfterExpiry`.
+- Only the token holder can finish: a wrong token fails `Claim`, and an
+  expired lease fails `Claim` even if nobody else reserved it:
+  `TestReservation_Claim_WrongTokenFails`, `TestReservation_Claim_ExpiredFails`.
+- `Cancel` frees the slot, and the reaper removes expired entries and stops
+  cleanly: `TestReservation_Cancel_FreesSlot`, `TestReaper_RemovesExpired`,
+  `TestReaper_Goroutine_StopsCleanly`.
+- A restart restores live reservations and drops expired and claimed ones:
+  `TestReservation_Crash_Recovery`,
+  `TestReservation_Recovery_HonoursClaimedTerminalState`.
+- Concurrent appends do not interleave:
+  `TestConcurrent_NoInterleave` (`internal/jsonl/jsonl_test.go`).
+- Fences strictly increase across reserve, expiry, re-reserve and claim, and
+  concurrent reservers never see a duplicate or decreasing one:
+  `TestFence_MonotonicAcrossReserveExpireReReserve`,
+  `TestFence_ConcurrentReserversSeeUniqueIncreasingFences` (`fence_test.go`).
+- The counter survives a restart, terminal ledger lines included, and a
+  ledger written before fences existed still loads:
+  `TestFence_SurvivesCloseAndReopen`, `TestFence_OldLedgerWithoutFencesLoads`.
+- A stale holder gets `ErrStaleFence` from fenced refresh, claim and cancel
+  once a newer holder took the item, and a downstream `FenceGuard` refuses an
+  older fence: `TestFence_StaleHolderRejected`,
+  `TestFenceGuard_RejectsOlderFence`.
+- `Refresh` extends the expiry, keeps the fence and rejects a wrong token or
+  an expired lease; a claimed item can be reserved again with a new token and
+  a larger fence: `TestReservation_Refresh_ExtendsExpiryAndKeepsFence`,
+  `TestReservation_ReReserveAfterClaim_Succeeds`.
+- Non-goal: the live state belongs to one `Registry` value. The ledger is
+  read once, in `NewRegistry`, so two registries opened on the same ledger do
+  not see each other later reservations and can issue the same fence; run one
+  registry per ledger and have other processes go through it.
+- Non-goal: the fence is checked only where the caller checks it. The
+  unfenced `Claim`, `Cancel` and `Refresh` still rely on the token alone, and
+  a downstream resource that never calls `CheckFence` is not protected.
+- Non-goal: the ledger is not fsynced, so a power loss can drop the newest
+  lines, including the newest fence. A process that restarts after that may
+  reissue a fence that a downstream resource already saw; this protects
+  against process crashes and stale holders, not against losing the ledger tail.
+- Non-goal: `Claim` does not remember an item as done. Once claimed, the same
+  ID can be reserved again; track finished work in your queue.
+
+## Where this fits
+
+When several agents or workers pull from one queue, an in-memory lock is lost
+with the process that held it. `leasequeue` makes the hold an explicit,
+expiring record in an append-only ledger, so a crashed worker cannot block an
+item forever and a stale worker cannot finish work that has been handed to
+someone else. It pairs with
+[durable-recovery](https://github.com/hairglasses-studio/durable-recovery)
+(resuming the crashed session), with
+[worktree-isolate](https://github.com/hairglasses-studio/worktree-isolate)
+(a separate working copy per holder) and with
+[agent-consensus](https://github.com/hairglasses-studio/agent-consensus)
+(quorum before a consequential action).
 
 ## Status
 
