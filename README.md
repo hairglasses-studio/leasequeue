@@ -194,6 +194,39 @@ downstream rejected worker-a write: leasequeue: stale fence, a newer holder has 
 
 The checks are `./ci.sh` (`go vet ./...` and `go test -count=1 ./...`).
 
+## Race demo: with and without the fence check
+
+`example/race` runs N workers against one item, twice. The workers take
+turns holding the lease (each takes over after the previous lease expired, on
+a fake clock, so there are no sleeps), which leaves N-1 stale holders and one
+current holder. A barrier then releases all N to write at once. In the fenced
+run each worker calls `Registry.CheckFence` with its fence before writing; in
+the unfenced run it writes without the check. The store is a mutex-guarded
+log, so the lost results are overwrites in the store, not data races.
+
+```sh
+go run ./example/race
+```
+
+Output from a real run (`go version go1.27.5 linux/amd64`, default 8 workers;
+the counts are the same on every run):
+
+```text
+without fence check: 8 workers, 8 writes accepted (7 from expired holders), 0 rejected (0 stale-fence), 7 results overwritten
+with fence check   : 8 workers, 1 writes accepted (0 from expired holders), 7 rejected (7 stale-fence), 0 results overwritten
+```
+
+`go test -race ./example/race` asserts these counts for 2, 8 and 32 workers
+(and 1 worker in the fenced test), 20 rounds each
+(`TestFencedAcceptsExactlyOneWrite`, `TestUnfencedAcceptsEveryWrite`). With the fence check removed from the demo,
+the fenced test fails with `accepted=2 rejected=0 stale=0, want 1, 1, 1`.
+
+Limits: the demo checks the fence and then writes in two steps, and no new
+lease is taken after the barrier, so nothing moves between the two. A real
+resource needs the check and the write to be one atomic step, which is what
+`FenceGuard` does. The demo runs in one process and does not test timing,
+crashes or a slow disk.
+
 ## Usage
 
 ```go
