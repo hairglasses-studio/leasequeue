@@ -227,6 +227,40 @@ resource needs the check and the write to be one atomic step, which is what
 `FenceGuard` does. The demo runs in one process and does not test timing,
 crashes or a slow disk.
 
+## Benchmarks
+
+`bench_test.go` times the three lease operations on a real ledger file:
+`BenchmarkReserve` (acquire a new item), `BenchmarkRefresh` (renew a live
+lease) and `BenchmarkCancel` (release; the leases are taken before the timer
+starts). Each operation is one ledger append plus a map update, and the file is
+opened and closed on every call.
+
+```sh
+go test -run '^$' -bench . -benchtime=2s -count=3 .
+```
+
+Output from one run (`go version go1.27.5 linux/amd64`, ledger in a
+temporary directory on tmpfs, other jobs running on the host):
+
+```text
+cpu: AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+BenchmarkReserve-8   	  148410	     15650 ns/op	    2832 B/op	      43 allocs/op
+BenchmarkReserve-8   	  146757	     15668 ns/op	    2834 B/op	      43 allocs/op
+BenchmarkReserve-8   	  153241	     15626 ns/op	    2826 B/op	      43 allocs/op
+BenchmarkRefresh-8   	  167355	     15528 ns/op	    2364 B/op	      38 allocs/op
+BenchmarkRefresh-8   	  146738	     15191 ns/op	    2363 B/op	      38 allocs/op
+BenchmarkRefresh-8   	  161472	     16135 ns/op	    2365 B/op	      38 allocs/op
+BenchmarkCancel-8    	  162368	     14770 ns/op	    3108 B/op	      44 allocs/op
+BenchmarkCancel-8    	  167432	     13100 ns/op	    3108 B/op	      44 allocs/op
+BenchmarkCancel-8    	  177490	     15109 ns/op	    3108 B/op	      44 allocs/op
+```
+
+Each operation took about 13 to 16 microseconds. The spread across the three
+runs of one benchmark was at most 15 percent (`BenchmarkCancel`, 13100 to
+15109 ns/op). Limits: the ledger is never fsynced, and tmpfs has no disk, so
+these figures say nothing about a real disk; one registry and one goroutine
+only, so there is no contention figure; one machine, one run.
+
 ## Usage
 
 ```go
