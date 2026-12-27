@@ -441,6 +441,17 @@ alongside
 (quorum before a consequential action). This repository does not import or
 test any of them.
 
+## How it was built
+
+This repository is developed with AI coding agents. The history records that
+in one place: commit `6a1ab63` carries an AI co-author trailer, and no other
+commit does (the only other trailer is from the dependency bot). The
+organisation's
+[AI policy](https://github.com/hairglasses-oss/.github/blob/main/AI_POLICY.md)
+asks for disclosure in the pull request description, not in commit trailers.
+The checks that count are the ones in this repository: `./ci.sh` and the
+workflow in `.github/workflows`, not an agent's report that they passed.
+
 ## Status
 
 No tagged releases yet. The API may change before v1.0.
