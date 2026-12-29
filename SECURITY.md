@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-leasequeue has no tagged releases yet. Fixes land on `main`.
+leasequeue has one tagged release, v0.1.0. Fixes land on `main`.
 
 ## Reporting a vulnerability
 
