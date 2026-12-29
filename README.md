@@ -454,7 +454,7 @@ workflow in `.github/workflows`, not an agent's report that they passed.
 
 ## Status
 
-No tagged releases yet. The API may change before v1.0.
+Latest release is v0.1.0. The API may change before v1.0.
 
 ## Related
 
