@@ -1,6 +1,6 @@
 # Contributing to leasequeue
 
-Issues and pull requests are welcome.
+Maintenance has ended. The instructions below describe the historical contribution process. New issues and pull requests are no longer reviewed.
 
 ## Before you open a pull request
 

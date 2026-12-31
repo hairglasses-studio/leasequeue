@@ -1,5 +1,7 @@
 # leasequeue
 
+> **Maintenance has ended.** The [v0.1.0 release](https://github.com/hairglasses-studio/leasequeue/releases/tag/v0.1.0) and its original Go module path remain available. No further public releases or security fixes are planned.
+
 [![ci](https://github.com/hairglasses-studio/leasequeue/actions/workflows/ci.yml/badge.svg)](https://github.com/hairglasses-studio/leasequeue/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/hairglasses-studio/leasequeue.svg)](https://pkg.go.dev/github.com/hairglasses-studio/leasequeue) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A small two-phase reservation (lease) protocol for coordinating exclusive
@@ -454,7 +456,7 @@ workflow in `.github/workflows`, not an agent's report that they passed.
 
 ## Status
 
-Latest release is v0.1.0. The API may change before v1.0.
+The final public release is v0.1.0. Existing users can pin `github.com/hairglasses-studio/leasequeue@v0.1.0`.
 
 ## Related
 
@@ -474,7 +476,7 @@ Part of a set of small Go packages for running fleets of coding agents:
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Report security issues as described in [SECURITY.md](SECURITY.md).
+The [contribution guide](CONTRIBUTING.md) is retained for reference. See [SECURITY.md](SECURITY.md) for private reporting guidance.
 
 ## License
 
